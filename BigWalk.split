@@ -1,0 +1,849 @@
+// Big Walk autosplitter (SplitScript port of the ASL version)
+//
+// UNVERIFIED: no SplitScript compiler was available when this was written, so the new
+// raw-memory parts (BigGame, SplitPuzzle) have never been compiled or run.
+// Offsets marked [ASL] come from the ASL comments for game build 1.5.1.
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+enum PlayerTarget {
+    P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11, P12,
+}
+
+settings {
+    /// Split when each tower's gourd homes are all filled.
+    "Split on Gourd Placement" => splitGourd key "SplitGourd": true,
+    "Gourd Towers" {
+        "Tutorial Tower" => tutorialTower key "TutorialTower": true,
+        "Red Tower" => redTower key "RedTower": true,
+        "Green Tower" => greenTower key "GreenTower": true,
+        "Yellow Tower" => yellowTower key "YellowTower": true,
+        "Blue Tower" => blueTower key "BlueTower": true,
+        "Final Tower" => finalTower key "FinalTower": true,
+        "Screw Tower" => screwTower key "ScrewTower": true,
+    },
+
+    /// Start the timer when the lobby reaches this many players.
+    "Target Player Count (start when lobby reaches this many)" => playerTarget: choice {
+        "1 Player" => PlayerTarget.P1 default,
+        "2 Players" => PlayerTarget.P2,
+        "3 Players" => PlayerTarget.P3,
+        "4 Players" => PlayerTarget.P4,
+        "5 Players" => PlayerTarget.P5,
+        "6 Players" => PlayerTarget.P6,
+        "7 Players" => PlayerTarget.P7,
+        "8 Players" => PlayerTarget.P8,
+        "9 Players" => PlayerTarget.P9,
+        "10 Players" => PlayerTarget.P10,
+        "11 Players" => PlayerTarget.P11,
+        "12 Players" => PlayerTarget.P12,
+    },
+
+    /// Split when the local player completes a gourd puzzle interaction.
+    "Split on Puzzle Finish Local Only" => splitPuzzle key "SplitPuzzle": false,
+
+    /// Split once when the screen turns fully white. Skipped if BigGame already triggered.
+    "(BigGoodbye) Split on Screen Full White" => bigGoodbye key "BigGoodbye": true,
+    "(BigGame) Split on Teleport to White Room" => bigGame key "BigGame": true,
+}
+
+tickRate {
+    attached: 60,
+}
+
+// ---------------------------------------------------------------------------
+// Managed schemas
+// ---------------------------------------------------------------------------
+
+struct UnityColor {
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+}
+
+image "Assembly-CSharp" {
+    class MainMenuManager {
+        /// MainMenuEntryMode: 0 MicCheck, 1 NoScreen, 2 CongratsMenu, 3 Congrats2Menu, 4 SplashScreen
+        static i32 entryMode;
+    }
+
+    class PlayerNetworking {
+        bool isPending;
+    }
+
+    class PlayerCharacter {
+        static List<PlayerCharacter> allPlayerCharacters;
+        PlayerNetworking? playerNetworking;
+    }
+
+    class Prop {}
+
+    class PropHome {
+        static List<PropHome> allPropHomes;
+        i32 pinGroup;
+        Prop? pinnedProp;
+        i32 saveableHomeName;
+    }
+
+    class EndingFadeBlind {
+        static EndingFadeBlind instance from "Instance";
+        Image fadeImage;
+    }
+
+    /// Raw-pointer views of the same classes (a metadata name can only be claimed once per class).
+    class PlayerCharacterRaw from "PlayerCharacter" {
+        static address allPlayers from "allPlayerCharacters";
+    }
+
+    class PropHomeRaw from "PropHome" {
+        static address allPropHomes;
+    }
+
+    class TeleportPoint {
+        /// Raw pointer to the static List<TeleportPoint> object.
+        static address allPoints;
+    }
+}
+
+image "Mirror" {
+    namespace Mirror {
+        class NetworkClient {
+            static i32 connectState;
+        }
+
+        class NetworkServer {
+            static bool active from "<active>k__BackingField";
+        }
+    }
+}
+
+image "UnityEngine.UI" {
+    namespace UnityEngine {
+        namespace UI {
+            class Image {
+                UnityColor m_Color;
+            }
+        }
+    }
+}
+
+/// EndingFadeBlind.Instance.fadeImage.m_Color.a
+fn readFadeAlpha() -> f32! {
+    let color = EndingFadeBlind.instance?.fadeImage?.m_Color?
+    return color.a
+}
+
+state Unity ["Big Walk.exe"] {
+    entryMode: i32 = MainMenuManager.entryMode else 0;
+    connState: i32 = NetworkClient.connectState else 0;
+    serverActive: bool = NetworkServer.active else false;
+    players: [PlayerCharacter] = PlayerCharacter.allPlayerCharacters else [];
+    propHomes: [PropHome] = PropHome.allPropHomes else [];
+    // None while the fade object does not exist. A missing object is NOT treated as 0.0,
+    // so a scene reload can no longer look like a fresh 0 -> 1 crossing.
+    imageAlpha: f32? = readFadeAlpha().discardError();
+}
+
+// ---------------------------------------------------------------------------
+// Data
+// ---------------------------------------------------------------------------
+
+struct Tower {
+    key: String,
+    homes: [i32],
+}
+
+let rewardGourd: i32 = 19 // PropGroup.RewardGourd
+
+let towers: [Tower] = [
+    Tower { key: "TutorialTower", homes: [150, 151, 152, 153] },
+    Tower { key: "RedTower", homes: [100, 101, 102, 103, 104] },
+    Tower { key: "GreenTower", homes: [110, 111, 112, 113, 114] },
+    Tower { key: "YellowTower", homes: [130, 131, 132, 133, 134] },
+    Tower { key: "BlueTower", homes: [120, 121, 122, 123, 124] },
+    Tower { key: "FinalTower", homes: [140, 141, 142, 143, 144, 145] },
+    Tower { key: "ScrewTower", homes: [160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174] },
+]
+
+let filledHomes = Set.new<i32>()
+let completedTowers = Set.new<String>()
+
+let isAllReady = false
+let readyTriggered = false
+let isPaused = false
+let notReadySincePause = false
+let ending = false
+
+// Ending state
+let goodbyeDone = false        // BigGoodbye already split this run
+let bigGameTriggered = false   // void teleport happened this run -> BigGoodbye is disabled
+let voidSeen = false
+let voidState: i32 = 0
+let voidShouldSplit = false
+
+// Puzzle state (one entry per PropHome object address seen)
+let puzzleShouldSplit = false
+let homeKeys: [u64] = []
+let homeIsGourd: [bool] = []
+let homeStates: [i32] = []
+
+let noValue: i32 = -999
+
+// Debug bookkeeping
+let lastPointCount: i32 = -1
+let lastHomeCount: i32 = -1
+let debugNamesDone = false
+
+// ---------------------------------------------------------------------------
+// Raw memory helpers
+//
+// A managed List<T> object is laid out as: +0x10 _items, +0x18 _size.
+// _items is an array object: elements start at +0x20, 8 bytes each. [ASL]
+// Every path below starts at the List object, so process.follow() walks:
+//   list -> _items -> element -> ... and returns the final address.
+// ---------------------------------------------------------------------------
+
+fn elemPath(i: u32, tail: [i64]) -> [i64] {
+    let path: [i64] = [0x10, 0x20 + (i as i64) * 8]
+    path.extend(tail)
+    return path
+}
+
+/// Same semantics as a DeepPointer: dereference every offset except the last, then add the last.
+fn walk(base: address, offs: [i64]) -> address! {
+    let last = offs.length() - 1
+    let cur = base
+    for k in 0u32..<last {
+        cur = process.read<address>(cur.offset(offs[k]))?
+    }
+    return cur.offset(offs[last])
+}
+
+fn followFrom(list: address, i: u32, tail: [i64]) -> address! {
+    return walk(list, elemPath(i, tail))
+}
+
+fn ptr(a: address, off: i64) -> address! {
+    return process.read<address>(a.offset(off))
+}
+
+/// Managed object -> native (+0x10) -> GameObject (+0x20) -> name pointer (+0x50) -> C string.
+fn objectName(list: address, i: u32) -> String {
+    let at = followFrom(list, i, [0x10, 0x20, 0x50, 0]) else return ""
+    return process.readUtf8(at, 64) else ""
+}
+
+fn listCount(list: address) -> u32 {
+    return process.read<u32>(list.offset(0x18)) else 0
+}
+
+// ---------------------------------------------------------------------------
+// BigGame: VoidRoomTeleporter -> PeckEffectTeleporter -> systemReference -> compressedState
+// ---------------------------------------------------------------------------
+
+/// Returns the compressedState (0 or 1) or `noValue` when the teleporter is not found.
+fn readVoidState() -> i32 {
+    let list = TeleportPoint.allPoints else return noValue
+    let count = listCount(list)
+    for i in 0u32..<count {
+        if objectName(list, i) != "VoidRoomTeleporter" {
+            continue
+        }
+        // TeleportPoint -> native -> GameObject -> component array (+0x20)
+        //   -> component #1 (+0x8 + 1*0x10) -> native (+0x18) -> GC handle -> managed object
+        //   -> systemReference (+0x20, first field of the inline struct = TrackedPeckState)
+        //   -> currentPeckContext.compressedState (+0x48)
+        let at = followFrom(list, i, [0x10, 0x20, 0x20, 0x18, 0x18, 0, 0x20, 0x48]) else return noValue
+        let value = process.read<i8>(at) else return noValue
+        return value as i32
+    }
+    return noValue
+}
+
+// ---------------------------------------------------------------------------
+// SplitPuzzle helpers
+// ---------------------------------------------------------------------------
+
+fn qRot(q: [f32], vec: [f32]) -> [f32] {
+    let tx = 2.0 * (q[1] * vec[2] - q[2] * vec[1])
+    let ty = 2.0 * (q[2] * vec[0] - q[0] * vec[2])
+    let tz = 2.0 * (q[0] * vec[1] - q[1] * vec[0])
+    return [
+        vec[0] + q[3] * tx + (q[1] * tz - q[2] * ty),
+        vec[1] + q[3] * ty + (q[2] * tx - q[0] * tz),
+        vec[2] + q[3] * tz + (q[0] * ty - q[1] * tx),
+    ]
+}
+
+fn qMul(a: [f32], b: [f32]) -> [f32] {
+    return [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+/// World position of a PropHome by walking its Transform hierarchy (stride 0x30 per node). [ASL]
+fn homeWorldPos(list: address, i: u32) -> [f32]! {
+    // GameObject component #0 is the Transform: native pointer.
+    let tn = followFrom(list, i, [0x10, 0x20, 0x20, 0x8, 0])?
+    let state = ptr(tn, 0x28)?
+    let nodeData = ptr(state, 0x18)?
+    let parents = ptr(state, 0x20)?
+    let index = process.read<i32>(tn.offset(0x30))?
+
+    // Collect the chain child -> root.
+    let chain: [i32] = []
+    let cur = index
+    for step in 0u32..<64u32 {
+        chain.push(cur)
+        if cur == 0 {
+            break
+        }
+        let parent = process.read<i32>(parents.offset((cur as i64) * 4))?
+        if parent < 0 || parent > 100000 {
+            break
+        }
+        cur = parent
+    }
+
+    let wp: [f32] = [0.0, 0.0, 0.0]
+    let wq: [f32] = [0.0, 0.0, 0.0, 1.0]
+    let ws: [f32] = [1.0, 1.0, 1.0]
+
+    // Apply root -> child.
+    let len = chain.length()
+    for k in 0u32..<len {
+        let n = chain[len - 1 - k]
+        let a = nodeData.offset((n as i64) * 0x30)
+        let lp: [f32] = [
+            process.read<f32>(a.offset(0x00))?,
+            process.read<f32>(a.offset(0x04))?,
+            process.read<f32>(a.offset(0x08))?,
+        ]
+        let lq: [f32] = [
+            process.read<f32>(a.offset(0x10))?,
+            process.read<f32>(a.offset(0x14))?,
+            process.read<f32>(a.offset(0x18))?,
+            process.read<f32>(a.offset(0x1C))?,
+        ]
+        let ls: [f32] = [
+            process.read<f32>(a.offset(0x20))?,
+            process.read<f32>(a.offset(0x24))?,
+            process.read<f32>(a.offset(0x28))?,
+        ]
+
+        let sp: [f32] = [lp[0] * ws[0], lp[1] * ws[1], lp[2] * ws[2]]
+        let rp = qRot(wq, sp)
+        wp[0] = wp[0] + rp[0]
+        wp[1] = wp[1] + rp[1]
+        wp[2] = wp[2] + rp[2]
+        let newQ = qMul(wq, lq)
+        for c in 0u32..<4u32 {
+            wq[c] = newQ[c]
+        }
+        ws[0] = ws[0] * ls[0]
+        ws[1] = ws[1] * ls[1]
+        ws[2] = ws[2] * ls[2]
+    }
+    return wp
+}
+
+/// 1 = nearest player is the local player, 0 = not, -1 = unknown.
+fn nearestPlayerIsLocal(pos: [f32]) -> i32 {
+    let list = PlayerCharacterRaw.allPlayers else return -1
+    let count = listCount(list)
+    let found = false
+    let bestDistSq: f32 = 0.0
+    let bestIsLocal = false
+
+    for i in 0u32..<count {
+        // PlayerCharacter +0x90 -> mover, mover +0x40/+0x44/+0x48 = position. [ASL]
+        let xAt = followFrom(list, i, [0x90, 0x40]) else {
+            print(`  player {i}: mover pointer FAILED`)
+            continue
+        }
+        let px = process.read<f32>(xAt) else continue
+        let py = process.read<f32>(xAt.offset(4)) else continue
+        let pz = process.read<f32>(xAt.offset(8)) else continue
+
+        let dx = px - pos[0]
+        let dy = py - pos[1]
+        let dz = pz - pos[2]
+        let distSq = dx * dx + dy * dy + dz * dz
+        print(`  player {i}: pos ({px}, {py}, {pz}) distSq {distSq}`)
+
+        if !found || distSq < bestDistSq {
+            // PlayerCharacter +0x40 -> NetworkIdentity, +0x22 isLocalPlayer. [ASL]
+            let localAt = followFrom(list, i, [0x40, 0x22]) else continue
+            let isLocal = process.read<bool>(localAt) else continue
+            print(`  player {i}: isLocalPlayer {isLocal}`)
+            found = true
+            bestDistSq = distSq
+            bestIsLocal = isLocal
+        }
+    }
+
+    if !found {
+        print(`  nearestPlayerIsLocal: no player readable (count {count})`)
+        return -1
+    }
+    print(`Nearest player distSq: {bestDistSq}`)
+    if bestIsLocal {
+        return 1
+    }
+    return 0
+}
+
+/// Scans every PropHome named GourdViceHome and reports whether the *local* player just
+/// changed one from state 1 to 0. Offsets [ASL]: PropHome.onPin +0x40 -> PeckSwitch,
+/// trackedStateSystem +0x20 -> TrackedPeckState, playerIdentity +0x38, compressedState +0x48.
+fn pollPuzzle() -> bool {
+    let list = PropHomeRaw.allPropHomes else return false
+    let count = listCount(list)
+    let completed = false
+
+    // Addresses are recycled when scenes reload; don't let the cache grow forever.
+    if homeKeys.length() > 4096 {
+        homeKeys.clear()
+        homeIsGourd.clear()
+        homeStates.clear()
+    }
+
+    for i in 0u32..<count {
+        let slotAt = followFrom(list, i, []) else continue
+        let key = process.read<u64>(slotAt) else continue
+        if key == 0 {
+            continue
+        }
+
+        // Index of this object in the cache; the name is only read once per object.
+        let idx: u32 = match homeKeys.indexOf(key) {
+            Some(found) => found,
+            None => {
+                let name = objectName(list, i)
+                homeKeys.push(key)
+                let isGourd = name == "GourdViceHome"
+                homeIsGourd.push(isGourd)
+                homeStates.push(noValue)
+                homeKeys.length() - 1
+            },
+        }
+
+        if !homeIsGourd[idx] {
+            continue
+        }
+
+        let stateAt = followFrom(list, i, [0x40, 0x20, 0x48]) else continue
+        let state = process.read<i8>(stateAt) else continue
+        let now = state as i32
+        let before = homeStates[idx]
+        homeStates[idx] = now
+
+        // First time we see this home: just record the state.
+        if before == noValue {
+            continue
+        }
+
+        if before == 1 && now == 0 {
+            let isLocal = false
+            let identityAt = followFrom(list, i, [0x40, 0x20, 0x38]) else continue
+            let identity = process.read<u64>(identityAt) else 0
+            print(`Puzzle home {i}: state 1 -> 0, playerIdentity {identity}`)
+            if identity != 0 {
+                let localAt = followFrom(list, i, [0x40, 0x20, 0x38, 0x22]) else continue
+                isLocal = process.read<bool>(localAt) else false
+            } else {
+                // No player identity on the interaction: use the nearest player instead.
+                let pos = homeWorldPos(list, i).discardError()
+                match pos {
+                    Some(p) => {
+                        let hx = p[0]
+                        let hy = p[1]
+                        let hz = p[2]
+                        print(`  fallback: home position ({hx}, {hy}, {hz})`)
+                        let result = nearestPlayerIsLocal(p)
+                        print(`  fallback: nearestPlayerIsLocal = {result}`)
+                        isLocal = result == 1
+                    },
+                    None => {
+                        print("  fallback: homeWorldPos FAILED")
+                        traceHome(list, i)
+                    },
+                }
+            }
+
+            if isLocal {
+                print("Local interaction completed: state 1 -> 0")
+                completed = true
+            }
+        }
+    }
+    return completed
+}
+
+// ---------------------------------------------------------------------------
+// Debug helpers (only used when "Debug log" is on)
+// ---------------------------------------------------------------------------
+
+fn pointCount() -> i32 {
+    let list = TeleportPoint.allPoints else return -2
+    return listCount(list) as i32
+}
+
+fn homeCountRaw() -> i32 {
+    let list = PropHomeRaw.allPropHomes else return -2
+    return listCount(list) as i32
+}
+
+/// Prints every pointer step towards the void teleporter's compressedState.
+fn traceVoid(list: address, i: u32) {
+    let tail: [i64] = [0x10, 0x20, 0x20, 0x18, 0x18, 0, 0x20, 0x48]
+    let part: [i64] = []
+    for k in 0u32..<8u32 {
+        part.push(tail[k])
+        let step = followFrom(list, i, part).discardError()
+        match step {
+            Some(a) => print(`  void step {k}: {a}`),
+            None => print(`  void step {k}: FAILED`),
+        }
+    }
+}
+
+/// Prints every step of the Transform walk for one PropHome so the failing read is visible.
+fn traceHome(list: address, i: u32) {
+    let tail: [i64] = [0x10, 0x20, 0x20, 0x8, 0]
+    let part: [i64] = []
+    for k in 0u32..<5u32 {
+        part.push(tail[k])
+        let step = followFrom(list, i, part).discardError()
+        match step {
+            Some(a) => print(`  trace tn step {k}: {a}`),
+            None => print(`  trace tn step {k}: FAILED`),
+        }
+    }
+    let tn = followFrom(list, i, tail) else {
+        print("  trace: transformNative FAILED")
+        return
+    }
+    let state = ptr(tn, 0x28) else {
+        print(`  trace: state (tn+0x28) FAILED, tn {tn}`)
+        return
+    }
+    let nodeData = ptr(state, 0x18) else {
+        print(`  trace: nodeData (state+0x18) FAILED, state {state}`)
+        return
+    }
+    let parents = ptr(state, 0x20) else {
+        print(`  trace: parents (state+0x20) FAILED, state {state}`)
+        return
+    }
+    let index = process.read<i32>(tn.offset(0x30)) else {
+        print(`  trace: index (tn+0x30) FAILED, tn {tn}`)
+        return
+    }
+    print(`  trace: tn {tn} state {state} nodeData {nodeData} parents {parents} index {index}`)
+    let cur = index
+    for step in 0u32..<8u32 {
+        let parent = process.read<i32>(parents.offset((cur as i64) * 4)) else {
+            print(`  trace: parent read FAILED at node {cur}`)
+            return
+        }
+        let localX = process.read<f32>(nodeData.offset((cur as i64) * 0x30)) else {
+            print(`  trace: node data read FAILED at node {cur}`)
+            return
+        }
+        print(`  trace: node {cur} parent {parent} localX {localX}`)
+        if cur == 0 || parent < 0 || parent > 100000 {
+            return
+        }
+        cur = parent
+    }
+}
+
+/// Walks list -> element -> native -> GameObject -> name and prints every address plus
+/// the name decoded as UTF-8 and UTF-16, so a wrong offset or encoding is visible.
+fn debugName(label: String, list: address, i: u32) {
+    let items = ptr(list, 0x10) else {
+        print(`  {label}[{i}] items: FAILED`)
+        return
+    }
+    let elem = ptr(items, 0x20 + (i as i64) * 8) else {
+        print(`  {label}[{i}] elem: FAILED (items {items})`)
+        return
+    }
+    let native = ptr(elem, 0x10) else {
+        print(`  {label}[{i}] native: FAILED (elem {elem})`)
+        return
+    }
+    let go = ptr(native, 0x20) else {
+        print(`  {label}[{i}] gameObject: FAILED (native {native})`)
+        return
+    }
+    let namePtr = ptr(go, 0x50) else {
+        print(`  {label}[{i}] namePtr: FAILED (gameObject {go})`)
+        return
+    }
+    let s8 = process.readUtf8(namePtr, 32) else "<utf8 failed>"
+    let s16 = process.readUtf16Le(namePtr, 16) else "<utf16 failed>"
+    let inl = process.readUtf8(go.offset(0x50), 32) else "<inline failed>"
+    print(`  {label}[{i}] elem {elem} native {native} go {go} namePtr {namePtr}`)
+    print(`  {label}[{i}] utf8="{s8}" utf16="{s16}" inline+0x50="{inl}"`)
+}
+
+fn dumpPoints() {
+    let list = TeleportPoint.allPoints else {
+        print("TeleportPoint.allPoints could not be read")
+        return
+    }
+    let count = listCount(list)
+    print(`TeleportPoint list at {list}, count {count}`)
+    for i in 0u32..<count {
+        let name = objectName(list, i)
+        if name == "VoidRoomTeleporter" {
+            traceVoid(list, i)
+        }
+    }
+}
+
+fn dumpHomes() {
+    let list = PropHomeRaw.allPropHomes else {
+        print("PropHome.allPropHomes could not be read")
+        return
+    }
+    let count = listCount(list)
+    let gourds = 0
+    for i in 0u32..<count {
+        if objectName(list, i) == "GourdViceHome" {
+            gourds += 1
+        }
+    }
+    print(`PropHome list at {list}, count {count}, GourdViceHome: {gourds}`)
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn targetPlayers(target: PlayerTarget) -> u32 {
+    return match target {
+        PlayerTarget.P1 => 1,
+        PlayerTarget.P2 => 2,
+        PlayerTarget.P3 => 3,
+        PlayerTarget.P4 => 4,
+        PlayerTarget.P5 => 5,
+        PlayerTarget.P6 => 6,
+        PlayerTarget.P7 => 7,
+        PlayerTarget.P8 => 8,
+        PlayerTarget.P9 => 9,
+        PlayerTarget.P10 => 10,
+        PlayerTarget.P11 => 11,
+        PlayerTarget.P12 => 12,
+    }
+}
+
+/// Lobby has exactly `target` players and none of them is pending.
+fn lobbyReady(players: [PlayerCharacter], target: u32) -> bool {
+    if players.length() != target {
+        return false
+    }
+    for player in players {
+        let networking = player.playerNetworking else return false
+        if networking.isPending {
+            return false
+        }
+    }
+    return true
+}
+
+fn allHomesFilled(homes: [i32]) -> bool {
+    for home in homes {
+        if !filledHomes.contains(home) {
+            return false
+        }
+    }
+    return true
+}
+
+/// The fade image went from below 1.0 to 1.0 or more between two *existing* readings.
+fn crossedWhite() -> bool {
+    let before = old.imageAlpha else return false
+    let after = current.imageAlpha else return false
+    return before < 1.0 && after >= 1.0
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+whileAttached {
+    if current.entryMode == 2 && old.entryMode != 2 {
+        ending = true
+    }
+
+    // ===== Ready check =====
+    let currentReady = lobbyReady(current.players, targetPlayers(settings.playerTarget))
+
+    if currentReady && !readyTriggered {
+        print("Lobby ready: player count reached and nobody pending")
+        readyTriggered = true
+        isAllReady = true
+    } else if !currentReady {
+        readyTriggered = false
+        isAllReady = false
+    }
+
+    // ===== Pause events =====
+    let selfLeave = old.connState == 2 && current.connState == 3
+    let passiveDisc = old.connState == 2 && current.connState == 4
+    let hostClosed = old.serverActive && !current.serverActive
+    let hostStop = selfLeave && current.serverActive
+
+    if current.connState != old.connState {
+        print(`ConnState: {old.connState} -> {current.connState}`)
+    }
+
+    if !ending && !isPaused && (passiveDisc || hostClosed || hostStop) {
+        print(`Lobby closed, pausing timer (passiveDisc={passiveDisc}, hostClosed={hostClosed}, hostStop={hostStop})`)
+        isPaused = true
+        notReadySincePause = false
+    } else if selfLeave && !isPaused {
+        print("Client left by itself, timer keeps running")
+    } else if isPaused {
+        // Must see "not ready" first, then "ready again": right after a disconnect the old
+        // player objects can still exist for a frame.
+        if !currentReady {
+            notReadySincePause = true
+        }
+        if ending || (notReadySincePause && currentReady) {
+            print("Resuming timer")
+            isPaused = false
+        }
+    }
+
+    // ===== BigGame: VoidRoomTeleporter compressedState 0 -> 1 =====
+    // Tracked whenever BigGame OR BigGoodbye is enabled, because BigGoodbye must know
+    // whether the void teleport already happened.
+    if settings.bigGame || settings.bigGoodbye {
+        let reading = readVoidState()
+        if reading != noValue {
+            if reading != voidState {
+                print(`VoidRoomTeleporter compressedState: {voidState} -> {reading}`)
+            }
+            // The first frame after the object appears only records the value.
+            if voidSeen && voidState == 0 && reading == 1 {
+                print("BigGame: compressedState 0 -> 1")
+                bigGameTriggered = true
+                voidShouldSplit = true
+            }
+            voidState = reading
+            voidSeen = true
+        } else {
+            voidSeen = false
+            voidState = 0
+        }
+    }
+
+    // ===== SplitPuzzle =====
+    if settings.splitPuzzle {
+        if pollPuzzle() {
+            puzzleShouldSplit = true
+        }
+    }
+
+    // ===== Filled gourd homes =====
+    if current.propHomes.length() > 0 {
+        filledHomes.clear()
+        for home in current.propHomes {
+            if home.pinGroup != rewardGourd {
+                continue
+            }
+            if home.pinnedProp is None {
+                continue
+            }
+            filledHomes.insert(home.saveableHomeName)
+        }
+    }
+}
+
+start {
+    // Lobby reached the chosen player count and nobody is pending.
+    if isAllReady {
+        isAllReady = false
+        return true
+    }
+    return false
+}
+
+split {
+    // BigGame first: it also disables BigGoodbye for the rest of the run.
+    if settings.bigGame && voidShouldSplit {
+        voidShouldSplit = false
+        print("BigGame split")
+        return true
+    }
+
+    // BigGoodbye fires at most once per run and never after the void teleport.
+    if settings.bigGoodbye && !goodbyeDone && !bigGameTriggered && crossedWhite() {
+        goodbyeDone = true
+        print("BigGoodbye split")
+        return true
+    }
+
+    if settings.splitPuzzle && puzzleShouldSplit {
+        puzzleShouldSplit = false
+        print("Puzzle Finish Split triggered")
+        return true
+    }
+
+    if !settings.splitGourd {
+        return false
+    }
+
+    for tower in towers {
+        if completedTowers.contains(tower.key) {
+            continue
+        }
+        if !settings.enabled(tower.key) {
+            continue
+        }
+        if allHomesFilled(tower.homes) {
+            completedTowers.insert(tower.key)
+            return true
+        }
+    }
+
+    return false
+}
+
+isLoading {
+    return isPaused
+}
+
+onReset {
+    filledHomes.clear()
+    completedTowers.clear()
+    isAllReady = false
+    readyTriggered = false
+    isPaused = false
+    notReadySincePause = false
+    ending = false
+
+    goodbyeDone = false
+    bigGameTriggered = false
+    voidSeen = false
+    voidState = 0
+    voidShouldSplit = false
+
+    lastPointCount = -1
+    lastHomeCount = -1
+    debugNamesDone = false
+    puzzleShouldSplit = false
+    homeKeys.clear()
+    homeIsGourd.clear()
+    homeStates.clear()
+}
